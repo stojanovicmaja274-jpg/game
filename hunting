@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Hunt — Survival Hunting Demo</title>
+  <style>
+    html,body{height:100%;margin:0;background:#0b0b0b;color:#ddd;font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial}
+    #game{display:block;margin:0 auto;background:#121212;box-shadow:0 10px 40px rgba(0,0,0,.7);}
+    #overlay{position:fixed;left:20px;top:20px;color:#cfcfcf;}
+    .hint{opacity:.8;font-size:13px}
+    #controls{position:fixed;right:20px;top:20px;color:#cfcfcf;text-align:right}
+    a.button{display:inline-block;padding:6px 10px;background:#232323;color:#ddd;border-radius:6px;text-decoration:none}
+    #msg{position:fixed;left:50%;transform:translateX(-50%);bottom:30px;background:rgba(0,0,0,0.6);padding:10px 14px;border-radius:8px;color:#fff}
+  </style>
+</head>
+<body>
+  <canvas id="game" width="1200" height="720"></canvas>
+  <div id="overlay">
+    <div class="hint">WASD / Arrow keys - move · Shift - walk silently · Space - interact/shoot · R - reload · F - flashlight</div>
+    <div class="hint">H - Toggle minimal HUD · I - Inventory</div>
+  </div>
+  <div id="controls">
+    <a class="button" id="download">Download HTML</a>
+  </div>
+  <div id="msg">Loading...</div>
+
+<script>
+/*
+  Hunt — Survival Hunting Demo
+  Single-file HTML/JS game. Lightweight simulation inspired by the prompt.
+  - No external assets required
+  - Simple AI prey (deer) that flees when player gets close or makes noise
+  - Footprint tracking, fog, day/night lighting
+  - Minimal inventory & resource management
+  - Toggle HUD (default mostly off)
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+let last = performance.now();
+let keys = {};
+let mouse = {x:0,y:0,down:false};
+
+// Game state
+let state = {
+  player: {
+    x: W/2, y: H/2, angle:0,
+    speed: 120, // px/s
+    walking: false, // quiet
+    stamina: 100,
+    ammo: 3,
+    hasGun: true,
+    inventory: {meat:0,fur:0,wood:10,water:2}
+  },
+  time: 0, // seconds -> changes lighting
+  fog: 0.7, // 0..1
+  footprints: [],
+  animals: [],
+  messages: [],
+  hud: false,
+  inventoryOpen: false,
+  flashlight: false
+};
+
+function rand(min,max){return Math.random()*(max-min)+min}
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+
+// Footprints
+function addFootprint(x,y,rot){state.footprints.push({x,y,rot,age:0});}
+
+// Spawn animals
+function spawnDeer(x,y){
+  state.animals.push({type:'deer',x,y, vx:0,vy:0, state:'idle', fear:0, speed:70, age:0});
+}
+
+// Create a few deer
+for(let i=0;i<6;i++) spawnDeer(rand(100,W-100), rand(100,H-100));
+
+// Sounds / messages
+function pushMsg(s, t=4000){state.messages.push({text:s, time:t});}
+
+// Controls
+window.addEventListener('keydown', e=>{keys[e.key.toLowerCase()]=true; if(e.key===' '){e.preventDefault();}});
+window.addEventListener('keyup', e=>{keys[e.key.toLowerCase()]=false;});
+canvas.addEventListener('mousemove', e=>{const r=canvas.getBoundingClientRect();mouse.x=e.clientX-r.left;mouse.y=e.clientY-r.top;});
+canvas.addEventListener('mousedown', e=>{mouse.down=true;});
+canvas.addEventListener('mouseup', e=>{mouse.down=false;});
+
+// Toggles
+window.addEventListener('keydown', e=>{
+  if(e.key.toLowerCase()==='h'){state.hud=!state.hud; pushMsg(state.hud? 'HUD ON' : 'HUD OFF',1500);} 
+  if(e.key.toLowerCase()==='i'){state.inventoryOpen=!state.inventoryOpen;}
+  if(e.key.toLowerCase()==='f'){state.flashlight=!state.flashlight;}
+  if(e.key.toLowerCase()==='r'){state.player.ammo = Math.min(3, state.player.ammo + 1); pushMsg('Reloaded 1 round');}
+});
+
+// Interaction / shoot
+function tryShoot(){
+  if(!state.player.hasGun) return pushMsg('No gun');
+  if(state.player.ammo<=0) return pushMsg('Click... no ammo');
+  state.player.ammo--;
+  pushMsg('Bang!');
+  // Make noise -> alert animals in radius; also recoil/aim shake
+  for(const a of state.animals){
+    const d = Math.hypot(a.x-state.player.x, a.y-state.player.y);
+    if(d<300){ a.fear += (300-d)/30; a.state='flee'; }
+  }
+  // Check hit: simple ray
+  const dir = Math.atan2(mouse.y - state.player.y, mouse.x - state.player.x);
+  for(const a of state.animals){
+    const ang = Math.atan2(a.y-state.player.y, a.x-state.player.x);
+    const dd = Math.hypot(a.x-state.player.x, a.y-state.player.y);
+    const da = Math.abs(((ang-dir)+Math.PI)%(Math.PI*2)-Math.PI);
+    if(dd<400 && da<0.25){ // hit
+      pushMsg('Hit! You wounded an animal');
+      a.state='wounded'; a.fear=80; a.vx = Math.cos(ang)*-50; a.vy = Math.sin(ang)*-50; a.health = (a.health||100)-80; if(a.health<=0){a.state='dead'; a.vx=0; a.vy=0; pushMsg('Animal killed. Harvest with Space.');}
+      break;
+    }
+  }
+}
+
+// Interaction key (space)
+window.addEventListener('keydown', e=>{if(e.key===' '){ // interact
+    // try harvest nearest dead animal
+    let nearest=null, nd=9999; for(const a of state.animals){ if(a.state==='dead'){ const d=Math.hypot(a.x-state.player.x,a.y-state.player.y); if(d<nd){nd=d; nearest=a;} }}
+    if(nearest && nd<50){ // harvest
+      state.player.inventory.meat += 2; state.player.inventory.fur += 1; pushMsg('Harvested meat and fur'); // remove animal
+      state.animals.splice(state.animals.indexOf(nearest),1);
+    } else {
+      tryShoot();
+    }
+  }});
+
+// Update loop
+function update(dt){
+  state.time += dt;
+  // fog pulses slightly
+  state.fog = 0.6 + 0.25*Math.sin(state.time*0.1);
+
+  // player movement
+  let dx=0,dy=0;
+  if(keys['w']||keys['arrowup']) dy-=1;
+  if(keys['s']||keys['arrowdown']) dy+=1;
+  if(keys['a']||keys['arrowleft']) dx-=1;
+  if(keys['d']||keys['arrowright']) dx+=1;
+  const walking = keys['shift'];
+  state.player.walking = walking;
+  let mag = Math.hypot(dx,dy);
+  if(mag>0){ dx/=mag; dy/=mag; }
+  const sp = state.player.speed * (walking?0.5:1);
+  state.player.x += dx*sp*dt; state.player.y += dy*sp*dt;
+  state.player.x = clamp(state.player.x, 20, W-20); state.player.y = clamp(state.player.y, 20, H-20);
+  state.player.angle = Math.atan2(mouse.y-state.player.y, mouse.x-state.player.x);
+
+  // leave footprints when walking normally
+  if(mag>0 && !walking){ if(Math.random()<dt*4) addFootprint(state.player.x + rand(-4,4), state.player.y + rand(-4,4), state.player.angle); }
+
+  // stamina
+  if(mag>0 && !walking) state.player.stamina = clamp(state.player.stamina - dt*1.2, 0, 100);
+  else state.player.stamina = clamp(state.player.stamina + dt*0.8, 0, 100);
+
+  // footprints age
+  for(const f of state.footprints){ f.age += dt; }
+  state.footprints = state.footprints.filter(f=>f.age<60);
+
+  // animals behavior
+  for(const a of state.animals){
+    a.age += dt;
+    if(a.state==='idle'){
+      // wander
+      if(Math.random()<dt*0.2){ a.vx = rand(-1,1)*30; a.vy = rand(-1,1)*30; }
+      // sense player
+      const d = Math.hypot(a.x-state.player.x, a.y-state.player.y);
+      // hearing: if player not walking quietly and within 220
+      if(!state.player.walking && d<220){ a.fear += (220-d)/40; a.state='alert'; }
+      // sight: simple cone
+      const ang = Math.atan2(a.y-state.player.y, a.x-state.player.x);
+      const da = Math.abs(((ang-state.player.angle)+Math.PI)%(Math.PI*2)-Math.PI);
+      if(d<120 && da<0.8){ a.fear += (120-d)/20; a.state='alert'; }
+    }
+    if(a.state==='alert'){
+      // look towards player, maybe flee
+      a.fear += dt*2;
+      if(a.fear>8) a.state='flee';
+    }
+    if(a.state==='flee'){
+      const ang = Math.atan2(a.y-state.player.y, a.x-state.player.x);
+      a.vx += Math.cos(ang)*a.speed*dt*0.5; a.vy += Math.sin(ang)*a.speed*dt*0.5;
+      // limit
+      const vmag = Math.hypot(a.vx,a.vy);
+      if(vmag>a.speed) { a.vx = a.vx/vmag * a.speed; a.vy = a.vy/vmag * a.speed; }
+      a.fear = Math.max(0,a.fear-dt*2);
+      if(a.fear<1) a.state='idle';
+    }
+    if(a.state==='wounded'){
+      a.vx *= 0.98; a.vy *= 0.98; a.fear = Math.min(100, a.fear+dt*5);
+      if((a.health||100)<=0) a.state='dead';
+    }
+    // integration
+    a.x += a.vx*dt; a.y += a.vy*dt;
+    // keep inside
+    a.x = clamp(a.x, 20, W-20); a.y = clamp(a.y, 20, H-20);
+  }
+
+  // messages
+  for(const m of state.messages){ m.time -= dt*1000; }
+  state.messages = state.messages.filter(m=>m.time>0);
+}
+
+// Render
+function render(){
+  // background forest gradient
+  const g = ctx.createLinearGradient(0,0,0,H);
+  const day = 0.2 + 0.6*(0.5 + 0.5*Math.sin(state.time*0.02)); // 0..1
+  g.addColorStop(0, `rgba(${30*day|0},${40*day|0},${30*day|0},1)`);
+  g.addColorStop(1, `rgba(${10*day|0},${18*day|0},${14*day|0},1)`);
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+  // draw vegetation (simple bushes)
+  for(let i=0;i<60;i++){
+    const bx = (i*83)%W + 20*(i%3); const by = (i*47)%H + 10*(i%4);
+    ctx.beginPath(); ctx.ellipse(bx,by,18,12,0,0,Math.PI*2); ctx.fillStyle = `rgba(20,40,14,${0.05 + (i%7)/30})`; ctx.fill();
+  }
+
+  // footprints (faded) - draw under animals
+  for(const f of state.footprints){
+    const a = clamp(1 - f.age/45, 0, 1);
+    ctx.save(); ctx.translate(f.x,f.y); ctx.rotate(f.rot);
+    ctx.globalAlpha = 0.25*a;
+    ctx.fillStyle = '#333'; ctx.fillRect(-6,-3,12,6);
+    ctx.restore(); ctx.globalAlpha = 1;
+  }
+
+  // animals
+  for(const a of state.animals){
+    if(a.state==='dead'){
+      ctx.save(); ctx.translate(a.x,a.y); ctx.rotate(a.age*0.01);
+      ctx.fillStyle = '#6b3e2a'; ctx.fillRect(-12,-6,24,12);
+      ctx.restore();
+      continue;
+    }
+    // body
+    ctx.beginPath(); ctx.ellipse(a.x,a.y,14,8,0,0,Math.PI*2); ctx.fillStyle = '#6b8b46'; ctx.fill();
+    // head
+    ctx.beginPath(); ctx.ellipse(a.x+12,a.y-6,6,4,0,0,Math.PI*2); ctx.fill();
+    // ears
+    ctx.beginPath(); ctx.moveTo(a.x+14,a.y-10); ctx.lineTo(a.x+18,a.y-14); ctx.lineTo(a.x+10,a.y-8); ctx.fill();
+  }
+
+  // player
+  ctx.save(); ctx.translate(state.player.x, state.player.y); ctx.rotate(state.player.angle);
+  // body
+  ctx.beginPath(); ctx.ellipse(0,0,12,16,0,0,Math.PI*2); ctx.fillStyle = '#8b6b52'; ctx.fill();
+  // gun (simple)
+  if(state.player.hasGun){ ctx.fillStyle='#222'; ctx.fillRect(6,-4,20,6); }
+  ctx.restore();
+
+  // fog overlay (soft)
+  const fogAlpha = clamp(state.fog, 0, 1);
+  ctx.fillStyle = `rgba(220,230,240,${0.06*fogAlpha})`;
+  ctx.fillRect(0,0,W,H);
+
+  // dark vignette
+  const vign = ctx.createRadialGradient(W/2,H/2,100, W/2,H/2,Math.max(W,H));
+  vign.addColorStop(0, 'rgba(0,0,0,0)'); vign.addColorStop(1, `rgba(0,0,0,${0.5 + (1-day)*0.6})`);
+  ctx.fillStyle = vign; ctx.fillRect(0,0,W,H);
+
+  // flashlight cone if on
+  if(state.flashlight){
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    const grad = ctx.createRadialGradient(state.player.x + Math.cos(state.player.angle)*120, state.player.y + Math.sin(state.player.angle)*120, 20, state.player.x + Math.cos(state.player.angle)*220, state.player.y + Math.sin(state.player.angle)*220, 340);
+    grad.addColorStop(0,'rgba(255,255,230,0.55)'); grad.addColorStop(1,'rgba(255,255,230,0)');
+    ctx.fillStyle = grad; ctx.fillRect(0,0,W,H);
+    ctx.restore();
+  }
+
+  // minimal HUD if enabled
+  if(state.hud){
+    ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(12,12,220,110);
+    ctx.fillStyle='#fff'; ctx.font='14px monospace';
+    ctx.fillText(`Stamina: ${Math.round(state.player.stamina)}`, 22,34);
+    ctx.fillText(`Ammo: ${state.player.ammo}`,22,54);
+    ctx.fillText(`Meat: ${state.player.inventory.meat}  Fur: ${state.player.inventory.fur}`,22,74);
+    ctx.fillText(`Wood: ${state.player.inventory.wood}  Water: ${state.player.inventory.water}`,22,94);
+  }
+
+  // messages
+  ctx.font='16px sans-serif'; ctx.textAlign='center';
+  for(let i=0;i<state.messages.length;i++){
+    const m = state.messages[i]; ctx.globalAlpha = clamp(m.time/3000, 0, 1);
+    ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(W/2-220, H-70- (i*28), 440, 28);
+    ctx.fillStyle='#fff'; ctx.fillText(m.text, W/2, H-52 - (i*28)); ctx.globalAlpha=1;
+  }
+
+  // small compass / mood indicator
+  ctx.fillStyle='rgba(0,0,0,0.4)'; ctx.fillRect(W-150,12,138,70);
+  ctx.fillStyle='#fff'; ctx.font='13px monospace'; ctx.textAlign='left';
+  const ttime = new Date( (state.time*1000) % (24*3600) );
+  ctx.fillText('Time: ' + Math.floor((state.time/60)%24) + ': ' + String(Math.floor((state.time%60))).padStart(2,'0'), W-140,34);
+  ctx.fillText('Fog: ' + state.fog.toFixed(2), W-140,54);
+
+  // small crosshair
+  ctx.strokeStyle='rgba(255,255,255,0.6)'; ctx.beginPath(); ctx.moveTo(mouse.x-8, mouse.y); ctx.lineTo(mouse.x+8, mouse.y); ctx.moveTo(mouse.x, mouse.y-8); ctx.lineTo(mouse.x, mouse.y+8); ctx.stroke(); ctx.strokeStyle='';
+}
+
+// Main loop
+function loop(now){
+  const dt = Math.min(0.05, (now-last)/1000);
+  update(dt);
+  render();
+  last = now; requestAnimationFrame(loop);
+}
+
+// Initial message and start
+pushMsg('You are alone. The forest is watching.');
+setTimeout(()=>{document.getElementById('msg').style.display='none';}, 2000);
+requestAnimationFrame(loop);
+
+// simple download function so user can save HTML directly
+const dl = document.getElementById('download'); dl.addEventListener('click', ()=>{
+  const blob = new Blob([document.documentElement.outerHTML], {type:'text/html'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = 'HuntSurvival_Game.html'; a.click(); URL.revokeObjectURL(url);
+});
+
+// Small accessibility: clicking canvas with right button toggles flashlight
+canvas.addEventListener('contextmenu', e=>{ e.preventDefault(); state.flashlight = !state.flashlight; pushMsg(state.flashlight? 'Flashlight ON' : 'Flashlight OFF',1200); });
+
+</script>
+</body>
+</html>
